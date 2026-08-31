@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cookie-manager-cli"
+version = "2.1.2"
+description = "A security-conscious CLI for inspecting, exporting, importing, editing, and replaying browser cookies you control."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+  "browser-cookie3==0.20.1",
+  "requests>=2.31,<3",
+]
+keywords = ["cookies", "browser", "cli", "http", "development", "testing"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Internet :: WWW/HTTP",
+  "Topic :: Software Development :: Testing",
+  "Topic :: Utilities",
+]
+
+[project.scripts]
+cookie-manager = "cookie_manager:main"
+
+[tool.setuptools]
+py-modules = ["cookie_manager"]
