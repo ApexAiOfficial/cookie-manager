@@ -369,3 +369,7 @@ Cookie Manager deliberately does not:
 - obtain cookies from accounts or systems the user does not control.
 
 The project is intentionally compact: one implementation module, focused tests, standard Python packaging metadata, a security policy, and CI appropriate to the stated cross-platform support claims.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "cookie-manager-cli"
 version = "2.1.2"
 description = "A security-conscious CLI for inspecting, exporting, importing, editing, and replaying browser cookies you control."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 dependencies = [
   "browser-cookie3==0.20.1",
