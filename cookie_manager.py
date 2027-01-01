@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Cookie Manager 2.1.2
+Cookie Manager 2.1.3
 ====================
 
 Safely inspect, edit, export, import, and replay cookies from browsers you
@@ -70,7 +70,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request as UrlRequest
 
 APP_NAME = "Cookie Manager"
-VERSION = "2.1.2"
+VERSION = "2.1.3"
 JSON_FORMAT = "cookie-manager"
 JSON_FORMAT_VERSION = 2
 DEFAULT_TIMEOUT = 20.0

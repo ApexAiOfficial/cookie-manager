@@ -744,6 +744,21 @@ class ValueRedactionTests(unittest.TestCase):
 
 
 class PublicCliContractTests(unittest.TestCase):
+    def test_every_place_names_the_same_version(self):
+        root = Path(cm.__file__).resolve().parent
+        if not (root / "pyproject.toml").is_file():
+            self.skipTest("the module is not imported from a source tree")
+        expected = {
+            "pyproject.toml": f'version = "{cm.VERSION}"',
+            "README.md": f"# Cookie Manager {cm.VERSION}",
+            "CHANGELOG.md": f"## {cm.VERSION} (",
+        }
+        for name, line in expected.items():
+            with self.subTest(file=name):
+                lines = (root / name).read_text(encoding="utf-8").splitlines()
+                self.assertTrue(any(item.startswith(line) for item in lines))
+        self.assertIn(f"Cookie Manager {cm.VERSION}\n", cm.__doc__)
+
     def test_no_arguments_prints_help_without_selecting_a_browser(self):
         stdout = io.StringIO()
         with mock.patch.object(

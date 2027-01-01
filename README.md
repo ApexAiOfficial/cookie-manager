@@ -1,4 +1,4 @@
-# Cookie Manager 2.1.2
+# Cookie Manager 2.1.3
 
 Cookie Manager is a security-conscious Python CLI for inspecting, editing, exporting, importing, and replaying browser cookies **you control and can legitimately access**.
 
@@ -376,6 +376,10 @@ Cookie Manager deliberately does not:
 - obtain cookies from accounts or systems the user does not control.
 
 The project is intentionally compact: one implementation module, focused tests, standard Python packaging metadata, a security policy, and CI appropriate to the stated cross-platform support claims.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
