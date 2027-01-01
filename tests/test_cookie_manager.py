@@ -627,6 +627,122 @@ class BehaviorTests(unittest.TestCase):
         self.assertFalse(args.verify_tls)
 
 
+class ValueRedactionTests(unittest.TestCase):
+    CONTENT = "made-up-session-token"
+    MASKED = "<nameless, 21 chars>"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+
+    def write_netscape(self, *rows):
+        path = self.directory / "cookies.txt"
+        path.write_text("# Netscape HTTP Cookie File\n" + "".join(rows), encoding="utf-8")
+        return path
+
+    def nameless_file(self):
+        return self.write_netscape(f"example.com\tFALSE\t/\tFALSE\t0\t\t{self.CONTENT}\n")
+
+    def run_cli(self, *arguments):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = cm.main(list(arguments))
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_repr_hides_the_value(self):
+        record = cm.CookieRecord("sid", self.CONTENT, "example.com")
+        self.assertNotIn(self.CONTENT, repr(record))
+        self.assertNotIn(self.CONTENT, repr([record]))
+        self.assertIn("sid", repr(record))
+        nameless = cm.load_netscape_records(self.nameless_file())[0]
+        self.assertNotIn(self.CONTENT, repr(nameless))
+
+    def test_list_hides_the_content_of_a_nameless_cookie(self):
+        path = str(self.nameless_file())
+        result, stdout, stderr = self.run_cli("--load-netscape", path, "--list")
+        self.assertEqual(result, 0)
+        self.assertNotIn(self.CONTENT, stdout + stderr)
+        self.assertIn(self.MASKED, stdout)
+        _, stdout, _ = self.run_cli("--load-netscape", path, "--list", "--show-values")
+        self.assertIn(self.CONTENT, stdout)
+
+    def test_invalid_nameless_cookie_is_not_quoted_in_the_error(self):
+        path = self.write_netscape("example.com\tFALSE\t/\tFALSE\t0\t\tmade up token\n")
+        result, stdout, stderr = self.run_cli("--load-netscape", str(path), "--list")
+        self.assertEqual(result, 1)
+        self.assertIn("Invalid cookie at line 2", stderr)
+        self.assertNotIn("made up token", stdout + stderr)
+
+    def test_nameless_cookie_stays_nameless_in_both_export_formats(self):
+        source = str(self.nameless_file())
+        for load, export in (
+            ("--load-json", "--export-json"),
+            ("--load-netscape", "--export-netscape"),
+        ):
+            with self.subTest(export=export):
+                output = str(self.directory / "export")
+                result, stdout, stderr = self.run_cli(
+                    "--load-netscape", source, export, output, "--force"
+                )
+                self.assertEqual(result, 0)
+                self.assertNotIn(self.CONTENT, stdout + stderr)
+                self.assertIn(self.CONTENT, Path(output).read_text(encoding="utf-8"))
+                _, stdout, stderr = self.run_cli(load, output, "--list")
+                self.assertNotIn(self.CONTENT, stdout + stderr)
+                self.assertIn(self.MASKED, stdout)
+
+    def test_nameless_cookie_is_replayed_without_printing_it(self):
+        record = cm.load_netscape_records(self.nameless_file())[0]
+        header = cm._strict_cookie_header([record.to_cookie()], "http://example.com/")
+        self.assertEqual(header, self.CONTENT)
+        self.assertEqual(cm._cookie_names_from_request(header), [self.MASKED])
+        self.assertEqual(cm._cookie_names_from_request(f"a=1; {header}"), ["a", self.MASKED])
+
+    def test_editor_does_not_print_the_content_of_a_nameless_cookie(self):
+        answers = {
+            "kept": (["edit 0", "", "", "", "", "", "", "", "quit", "y"], ""),
+            "named": (["edit 0", "sid", "", "", "", "", "", "", "quit", "y"], ""),
+            "new content": (["edit 0", "", "", "", "", "", "", "", "quit", "y"], "other"),
+            "deleted": (["delete 0", "quit", "y"], ""),
+        }
+        expected = {
+            "kept": [(self.CONTENT, "", True)],
+            "named": [("sid", self.CONTENT, False)],
+            "new content": [("other", "", True)],
+            "deleted": [],
+        }
+        for case, (typed, hidden) in answers.items():
+            with self.subTest(case=case):
+                records = cm.load_netscape_records(self.nameless_file())
+                output = io.StringIO()
+
+                def answer(prompt="", replies=iter(typed), screen=output):
+                    screen.write(prompt)
+                    return next(replies)
+
+                with mock.patch("builtins.input", side_effect=answer):
+                    with mock.patch.object(cm.getpass, "getpass", return_value=hidden):
+                        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                            cm.interactive_editor(
+                                records,
+                                show_values=False,
+                                force=False,
+                                bare_json=False,
+                                timeout=2,
+                                allow_redirects=True,
+                                preview_bytes=100,
+                                headers={},
+                                user_agent=None,
+                                verify_tls=True,
+                            )
+                self.assertNotIn(self.CONTENT, output.getvalue())
+                self.assertEqual(
+                    [(record.name, record.value, record.nameless) for record in records],
+                    expected[case],
+                )
+
+
 class PublicCliContractTests(unittest.TestCase):
     def test_no_arguments_prints_help_without_selecting_a_browser(self):
         stdout = io.StringIO()
@@ -694,6 +810,8 @@ class PublicCliContractTests(unittest.TestCase):
                 result = cm.main(["--load-json", str(path), "--list"])
         self.assertEqual(result, 0)
         self.assertIn("sid", stdout.getvalue())
+        self.assertIn("<6 chars>", stdout.getvalue())
+        self.assertNotIn("secret", stdout.getvalue() + stderr.getvalue())
         self.assertNotIn("Loaded 1 cookie", stdout.getvalue())
         self.assertIn("Loaded 1 cookie", stderr.getvalue())
 

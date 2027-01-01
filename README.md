@@ -142,7 +142,7 @@ help, h
 quit, q
 ```
 
-Cookie values remain redacted in listings unless `--show-values` is supplied or value visibility is explicitly toggled in the editor. Default redaction reveals only the value length, not any credential characters. New values are entered through hidden terminal input.
+Cookie values remain redacted in listings unless `--show-values` is supplied or value visibility is explicitly toggled in the editor. Default redaction reveals only the value length, not any credential characters. A cookie without a name (an empty name field in a Netscape file) is listed as `<nameless, N chars>`, because its only content is its value. New values are entered through hidden terminal input.
 
 ### Replay cookies with an HTTP GET
 
