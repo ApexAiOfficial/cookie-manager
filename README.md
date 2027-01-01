@@ -154,6 +154,8 @@ cookie-manager \
 
 The result reports status, final URL, redirect count, content type, content length, and the **names** of cookies attached to the final request. Cookie values are not printed by default.
 
+A cookie without a name counts as having its content as its name. If another cookie of that name has the same domain and path, only the later of the two is sent, without a warning.
+
 A bounded textual body preview is opt-in:
 
 ```bash
