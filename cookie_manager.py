@@ -262,8 +262,9 @@ class CookieRecord:
         )
 
     @property
-    def identity(self) -> tuple[str, str, str]:
-        return (self.name, self.domain.lower(), self.path)
+    def identity(self) -> tuple[str, str, str, bool]:
+        # The content of a nameless cookie is stored in ``name`` but is not a name.
+        return (self.name, self.domain.lower(), self.path, self.nameless)
 
     def is_expired(self, now: Optional[float] = None) -> bool:
         return self.expires is not None and self.expires <= int(now or time.time())
@@ -588,7 +589,8 @@ def available_browser_loaders(module: Any) -> dict[str, Any]:
 
 
 def _table_names(uri: str) -> set[str]:
-    with closing(sqlite3.connect(uri, uri=True)) as connection:
+    # Do not wait for a lock: a running browser can hold it for as long as it runs.
+    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as connection:
         return {
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")

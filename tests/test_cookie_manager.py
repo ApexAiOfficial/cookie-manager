@@ -493,7 +493,10 @@ class FirefoxExpiryUnitTests(unittest.TestCase):
             running.execute("PRAGMA journal_mode = WAL")
             running.execute("UPDATE moz_cookies SET value = 'made-up-too'")
             running.commit()
+            started = time.monotonic()
             self.assertEqual(cm.resolve_browser_name(None, str(database), None), "firefox")
+            # SQLite would otherwise wait five seconds for the lock.
+            self.assertLess(time.monotonic() - started, 2)
 
 
 class BehaviorTests(unittest.TestCase):
@@ -691,6 +694,19 @@ class ValueRedactionTests(unittest.TestCase):
                 _, stdout, stderr = self.run_cli(load, output, "--list")
                 self.assertNotIn(self.CONTENT, stdout + stderr)
                 self.assertIn(self.MASKED, stdout)
+
+    def test_nameless_cookie_is_no_duplicate_of_a_cookie_named_like_its_content(self):
+        named = "example.com\tFALSE\t/\tFALSE\t0\tsid\tmade-up\n"
+        nameless = "example.com\tFALSE\t/\tFALSE\t0\t\tsid\n"
+        for rows in ((named, nameless), (nameless, named)):
+            with self.subTest(rows=rows):
+                records = cm.load_netscape_records(self.write_netscape(*rows))
+                unique, count = cm.deduplicate([*records, *records])
+                self.assertEqual(count, 2)
+                self.assertEqual(
+                    {(record.name, record.value, record.nameless) for record in unique},
+                    {("sid", "made-up", False), ("sid", "", True)},
+                )
 
     def test_nameless_cookie_is_replayed_without_printing_it(self):
         record = cm.load_netscape_records(self.nameless_file())[0]

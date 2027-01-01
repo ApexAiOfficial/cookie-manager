@@ -2,7 +2,7 @@
 
 Notable changes to Cookie Manager. Versions follow [Semantic Versioning](https://semver.org/).
 
-## 2.1.3 (unreleased)
+## 2.1.3 (2027-01-01)
 
 ### Fixed
 
