@@ -87,6 +87,10 @@ cookie-manager \
 
 Firefox-derived profiles that use the same cookie schema can use the same mechanism when the database is actually accessible.
 
+Firefox 142 and later store the cookie expiry in milliseconds, earlier versions in seconds. Cookie Manager reads the schema version of the database and converts accordingly, for Firefox, LibreWolf, and other Firefox-derived profiles.
+
+The database can be read while the browser is running. Cookies that the browser has so far written only to its write-ahead log (`cookies.sqlite-wal`) are not included; close the browser first when the export must be complete.
+
 Chromium-family databases require the browser to be named explicitly because decryption/keyring behavior can differ by browser:
 
 ```bash
@@ -322,7 +326,8 @@ The suite covers, among other things:
 - safe handling of final-path symlinks on POSIX;
 - browser-loader argument routing;
 - explicit source-selection behavior;
-- Firefox DB schema inference and Chromium refusal-to-guess behavior;
+- Firefox DB schema inference, including a locked database, and Chromium refusal-to-guess behavior;
+- Firefox expiry units before and after Firefox 142, read through the real `browser-cookie3` loaders from made-up databases;
 - import file/record limits;
 - positive finite HTTP timeout parsing;
 - Secure and path cookie policy at the send-time replay layer;

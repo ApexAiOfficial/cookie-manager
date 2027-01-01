@@ -79,6 +79,15 @@ MAX_IMPORT_BYTES = 64 * 1024 * 1024
 MAX_COOKIE_RECORDS = 100_000
 MAX_COOKIE_EXPIRY = 253_402_300_799  # 9999-12-31 23:59:59 UTC
 
+# browser-cookie3 loaders that read a Firefox ``moz_cookies`` table, with the class
+# that locates the default profile for each of them.
+FIREFOX_LOADER_CLASSES = {"firefox": "Firefox", "librewolf": "LibreWolf"}
+# Firefox 142 raised the cookie database schema to 16 and multiplied every stored
+# expiry by 1000: seconds up to schema 15, milliseconds from schema 16. See
+# netwerk/cookie/CookiePersistentStorage.cpp, commit 5869af852cd2 (2025-06-24,
+# bug 1972757). browser-cookie3 0.20.1 returns the stored number unchanged.
+FIREFOX_MILLISECOND_EXPIRY_SCHEMA = 16
+
 BROWSER_NAMES = (
     "chrome",
     "chromium",
@@ -538,21 +547,28 @@ def available_browser_loaders(module: Any) -> dict[str, Any]:
     }
 
 
+def _table_names(uri: str) -> set[str]:
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        return {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+
+
 def infer_cookie_database_family(path: Path) -> str:
     """Infer Firefox vs Chromium schema without reading cookie values."""
     expanded = path.expanduser()
     if not expanded.is_file():
         raise CookieManagerError(f"Cookie database not found: {expanded}")
 
-    uri = expanded.resolve().as_uri() + "?mode=ro"
+    base_uri = expanded.resolve().as_uri()
     try:
-        with closing(sqlite3.connect(uri, uri=True)) as connection:
-            tables = {
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
+        try:
+            tables = _table_names(base_uri + "?mode=ro")
+        except sqlite3.OperationalError:
+            # A running Firefox keeps an exclusive lock on the database. Table names do
+            # not change while it runs, so they can be read without taking a lock.
+            tables = _table_names(base_uri + "?mode=ro&immutable=1")
     except sqlite3.Error as exc:
         raise CookieManagerError(f"Could not inspect cookie database: {exc}") from exc
 
@@ -589,6 +605,46 @@ def resolve_browser_name(
         "for example --browser chrome, --browser edge, or --browser brave, so the "
         "correct keyring and decryption settings are used."
     )
+
+
+def _firefox_database_path(module: Any, selected: str) -> Optional[str]:
+    """Return the default-profile database that browser-cookie3 would open."""
+    browser_class = getattr(module, FIREFOX_LOADER_CLASSES[selected], None)
+    if browser_class is None:
+        return None
+    return getattr(browser_class(), "cookie_file", None)
+
+
+def _sqlite_user_version(path: Optional[str]) -> Optional[int]:
+    """Read ``PRAGMA user_version`` from the file header, without locking the database.
+
+    The SQLite file format stores it as a big-endian integer at byte 60. Reading the
+    header works while Firefox holds its lock, and it describes the same main database
+    file that browser-cookie3 copies.
+    """
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(64)
+    except OSError:
+        return None
+    if len(header) < 64 or not header.startswith(b"SQLite format 3\x00"):
+        return None
+    return int.from_bytes(header[60:64], "big")
+
+
+def _firefox_expiry_seconds(expires: Any, schema_version: Optional[int]) -> Any:
+    """Convert a stored Firefox expiry to whole seconds since the Unix epoch."""
+    if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+        return expires
+    if schema_version:
+        in_milliseconds = schema_version >= FIREFOX_MILLISECOND_EXPIRY_SCHEMA
+    else:
+        # No schema version to go by: a number past the year 9999 in seconds can only
+        # be milliseconds.
+        in_milliseconds = expires > MAX_COOKIE_EXPIRY
+    return int(expires // 1000) if in_milliseconds else expires
 
 
 def load_browser_records(
@@ -630,7 +686,15 @@ def load_browser_records(
             upstream_domain = normalize_filter_domain(domain)
         kwargs["domain_name"] = upstream_domain
 
+    is_firefox = selected in FIREFOX_LOADER_CLASSES
+    schema_version: Optional[int] = None
     try:
+        if is_firefox:
+            if "cookie_file" not in kwargs and "cookie_file" in signature.parameters:
+                default_database = _firefox_database_path(module, selected)
+                if default_database:
+                    kwargs["cookie_file"] = default_database
+            schema_version = _sqlite_user_version(kwargs.get("cookie_file"))
         jar = loader(**kwargs)
     except Exception as exc:
         browser_error = getattr(module, "BrowserCookieError", ())
@@ -645,6 +709,8 @@ def load_browser_records(
     records: list[CookieRecord] = []
     errors: list[str] = []
     for index, cookie in enumerate(jar):
+        if is_firefox:
+            cookie.expires = _firefox_expiry_seconds(cookie.expires, schema_version)
         try:
             records.append(CookieRecord.from_cookie(cookie))
         except ValidationError as exc:

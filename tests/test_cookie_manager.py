@@ -3,7 +3,9 @@ import io
 import json
 import os
 import socket
+import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -338,6 +340,117 @@ class BrowserLoaderTests(unittest.TestCase):
         self.assertEqual(calls["domain_name"], "")
 
 
+class FirefoxExpiryUnitTests(unittest.TestCase):
+    """Read made-up cookies.sqlite files through the real browser-cookie3 loaders.
+
+    Firefox stored the expiry in seconds up to schema 15 and stores it in milliseconds
+    from schema 16 (Firefox 142).
+    """
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.future = int(time.time()) + 30 * 86400
+        self.past = int(time.time()) - 86400
+
+    def make_database(self, path, *, schema_version, scale):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, name TEXT, value TEXT, "
+                "host TEXT, path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER)"
+            )
+            connection.executemany(
+                "INSERT INTO moz_cookies (name, value, host, path, expiry, isSecure, isHttpOnly) "
+                "VALUES (?, 'made-up', '.example.com', '/', ?, 1, 0)",
+                [
+                    ("live", self.future * scale + (scale - 1)),
+                    ("expired", self.past * scale),
+                ],
+            )
+            connection.execute(f"PRAGMA user_version = {schema_version}")
+            connection.commit()
+        return path
+
+    def export(self, *arguments):
+        output = self.directory / "export.json"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = cm.main([*arguments, "--export-json", str(output), "--force"])
+        self.assertEqual(result, 0, stderr.getvalue())
+        cookies = json.loads(output.read_text(encoding="utf-8"))["cookies"]
+        return {cookie["name"]: cookie["expires"] for cookie in cookies}, stderr.getvalue()
+
+    def test_both_units_load_and_expired_cookies_stay_omitted(self):
+        for schema_version, scale in ((15, 1), (16, 1000), (17, 1000)):
+            database = self.make_database(
+                self.directory / f"schema-{schema_version}" / "cookies.sqlite",
+                schema_version=schema_version,
+                scale=scale,
+            )
+            # Without --browser, the path any Firefox fork uses, the family is inferred.
+            for browser in ([], ["--browser", "firefox"], ["--browser", "librewolf"]):
+                with self.subTest(schema_version=schema_version, browser=browser):
+                    arguments = [*browser, "--cookie-file", str(database)]
+                    cookies, messages = self.export(*arguments)
+                    self.assertEqual(cookies, {"live": self.future})
+                    self.assertIn("Omitted 1 expired cookie(s)", messages)
+                    self.assertNotIn("skipped", messages)
+
+                    cookies, _ = self.export(*arguments, "--include-expired")
+                    self.assertEqual(cookies, {"live": self.future, "expired": self.past})
+
+    def test_unit_is_recognized_when_the_schema_version_is_missing(self):
+        for scale in (1, 1000):
+            with self.subTest(scale=scale):
+                database = self.make_database(
+                    self.directory / f"scale-{scale}" / "cookies.sqlite",
+                    schema_version=0,
+                    scale=scale,
+                )
+                cookies, _ = self.export("--cookie-file", str(database))
+                self.assertEqual(cookies, {"live": self.future})
+
+    def test_default_profile_uses_the_schema_of_its_own_database(self):
+        home = self.directory / "home"
+        if sys.platform == "win32":
+            roots = {"firefox": "Mozilla/Firefox", "librewolf": "librewolf"}
+        elif sys.platform == "darwin":
+            support = "Library/Application Support/"
+            roots = {"firefox": support + "Firefox", "librewolf": support + "librewolf"}
+        else:
+            roots = {"firefox": ".mozilla/firefox", "librewolf": ".librewolf"}
+        for browser, root in roots.items():
+            self.make_database(
+                home / root / "made-up.default" / "cookies.sqlite",
+                schema_version=16,
+                scale=1000,
+            )
+            (home / root / "profiles.ini").write_text(
+                "[Profile0]\nName=default\nIsRelative=1\nPath=made-up.default\nDefault=1\n",
+                encoding="utf-8",
+            )
+        environment = {
+            name: str(home) for name in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
+        }
+        for browser in roots:
+            with self.subTest(browser=browser), mock.patch.dict(os.environ, environment):
+                cookies, _ = self.export("--browser", browser, "--domain", "example.com")
+                self.assertEqual(cookies, {"live": self.future})
+
+    def test_database_locked_by_a_running_browser_can_be_recognized(self):
+        database = self.make_database(
+            self.directory / "cookies.sqlite", schema_version=16, scale=1000
+        )
+        with contextlib.closing(sqlite3.connect(database)) as running:
+            running.execute("PRAGMA locking_mode = EXCLUSIVE")
+            running.execute("PRAGMA journal_mode = WAL")
+            running.execute("UPDATE moz_cookies SET value = 'made-up-too'")
+            running.commit()
+            self.assertEqual(cm.resolve_browser_name(None, str(database), None), "firefox")
+
+
 class BehaviorTests(unittest.TestCase):
     def test_deduplicate_last_wins(self):
         one = cm.CookieRecord("sid", "old", "example.com")
@@ -496,8 +609,6 @@ class PublicCliContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             firefox_db = Path(directory) / "firefox.sqlite"
             chromium_db = Path(directory) / "chromium.sqlite"
-            import sqlite3
-
             with contextlib.closing(sqlite3.connect(firefox_db)) as connection:
                 connection.execute("CREATE TABLE moz_cookies (id INTEGER)")
                 connection.commit()
