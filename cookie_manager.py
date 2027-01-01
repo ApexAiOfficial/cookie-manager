@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Cookie Manager 2.1.2
+Cookie Manager 2.1.3
 ====================
 
 Safely inspect, edit, export, import, and replay cookies from browsers you
@@ -70,7 +70,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request as UrlRequest
 
 APP_NAME = "Cookie Manager"
-VERSION = "2.1.2"
+VERSION = "2.1.3"
 JSON_FORMAT = "cookie-manager"
 JSON_FORMAT_VERSION = 2
 DEFAULT_TIMEOUT = 20.0
@@ -78,6 +78,15 @@ DEFAULT_PREVIEW_BYTES = 800
 MAX_IMPORT_BYTES = 64 * 1024 * 1024
 MAX_COOKIE_RECORDS = 100_000
 MAX_COOKIE_EXPIRY = 253_402_300_799  # 9999-12-31 23:59:59 UTC
+
+# browser-cookie3 loaders that read a Firefox ``moz_cookies`` table, with the class
+# that locates the default profile for each of them.
+FIREFOX_LOADER_CLASSES = {"firefox": "Firefox", "librewolf": "LibreWolf"}
+# Firefox 142 raised the cookie database schema to 16 and multiplied every stored
+# expiry by 1000: seconds up to schema 15, milliseconds from schema 16. See
+# netwerk/cookie/CookiePersistentStorage.cpp, commit 5869af852cd2 (2025-06-24,
+# bug 1972757). browser-cookie3 0.20.1 returns the stored number unchanged.
+FIREFOX_MILLISECOND_EXPIRY_SCHEMA = 16
 
 BROWSER_NAMES = (
     "chrome",
@@ -98,6 +107,12 @@ BROWSER_NAMES = (
 AUTH_COOKIE_RE = re.compile(
     r"(?:^|[_\-.])(?:session|sess|auth|token|access|refresh|sid|jwt|login|sso|user)(?:$|[_\-.])",
     re.IGNORECASE,
+)
+# browser-cookie3 raises one of these when a Chromium-based browser on Windows has
+# encrypted a cookie with a key that only the browser itself can use.
+WINDOWS_DECRYPTION_ERRORS = (
+    "Unable to get key for cookie decryption",
+    "Failed to decrypt the cipher text with DPAPI",
 )
 TEXT_CONTENT_TYPES = (
     "text/",
@@ -129,7 +144,12 @@ class CancelledError(CookieManagerError):
 
 @dataclass
 class CookieRecord:
-    """Portable cookie representation with round-trip metadata."""
+    """Portable cookie representation with round-trip metadata.
+
+    ``nameless`` marks a cookie that was set without a name. Following the Netscape
+    file convention its content is kept in ``name`` and ``value`` stays empty, so the
+    content is a credential and ``display_name`` has to be used for output.
+    """
 
     name: str
     value: str
@@ -140,10 +160,14 @@ class CookieRecord:
     httponly: bool = False
     host_only: bool = True
     rest: dict[str, Any] = field(default_factory=dict)
+    nameless: bool = False
 
     def __post_init__(self) -> None:
-        self.name = _normalize_name(self.name)
+        self.nameless = _coerce_bool(self.nameless, "nameless")
+        self.name = _normalize_name(self.name, nameless=self.nameless)
         self.value = _normalize_value(self.value)
+        if self.nameless and self.value:
+            raise ValidationError("A nameless cookie cannot also have a separate value")
         self.host_only = _coerce_bool(self.host_only, "host_only")
         self.domain = _normalize_cookie_domain(self.domain, self.host_only)
         self.path = _normalize_path(self.path)
@@ -158,6 +182,21 @@ class CookieRecord:
             for key in list(self.rest):
                 if key.lower() == "httponly":
                     del self.rest[key]
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(name={self.display_name()!r}, "
+            f"value={redact_value(self.value)!r}, domain={self.domain!r}, "
+            f"path={self.path!r}, secure={self.secure!r}, expires={self.expires!r}, "
+            f"httponly={self.httponly!r}, host_only={self.host_only!r}, "
+            f"rest={self.rest!r}, nameless={self.nameless!r})"
+        )
+
+    def display_name(self, show: bool = False) -> str:
+        """Return the name for output, hiding the content of a nameless cookie."""
+        if self.nameless and not show:
+            return _redacted_nameless(self.name)
+        return self.name
 
     @classmethod
     def from_cookie(cls, cookie: Cookie) -> "CookieRecord":
@@ -219,11 +258,13 @@ class CookieRecord:
             httponly=False if httponly is None else httponly,
             host_only=host_only,
             rest=dict(rest) if isinstance(rest, Mapping) else {},
+            nameless=raw.get("nameless", False),
         )
 
     @property
-    def identity(self) -> tuple[str, str, str]:
-        return (self.name, self.domain.lower(), self.path)
+    def identity(self) -> tuple[str, str, str, bool]:
+        # The content of a nameless cookie is stored in ``name`` but is not a name.
+        return (self.name, self.domain.lower(), self.path, self.nameless)
 
     def is_expired(self, now: Optional[float] = None) -> bool:
         return self.expires is not None and self.expires <= int(now or time.time())
@@ -246,6 +287,8 @@ class CookieRecord:
         }
         if extra_rest:
             result["rest"] = extra_rest
+        if self.nameless:
+            result["nameless"] = True
         return result
 
     def to_cookie(self) -> Cookie:
@@ -256,7 +299,8 @@ class CookieRecord:
         return Cookie(
             version=0,
             name=self.name,
-            value=self.value,
+            # http.cookiejar sends a cookie without "=" when its value is None.
+            value=None if self.nameless else self.value,
             port=None,
             port_specified=False,
             domain=self.domain,
@@ -274,11 +318,17 @@ class CookieRecord:
         )
 
 
-def _normalize_name(value: Any) -> str:
+def _redacted_nameless(content: str) -> str:
+    return f"<nameless, {len(content)} chars>"
+
+
+def _normalize_name(value: Any, *, nameless: bool = False) -> str:
     name = str(value)
     if not name:
         raise ValidationError("Cookie name cannot be empty")
     if not TOKEN_RE.fullmatch(name):
+        if nameless:
+            raise ValidationError("Nameless cookie has unsupported characters in its content")
         raise ValidationError(f"Invalid cookie name: {name!r}")
     return name
 
@@ -538,21 +588,29 @@ def available_browser_loaders(module: Any) -> dict[str, Any]:
     }
 
 
+def _table_names(uri: str) -> set[str]:
+    # Do not wait for a lock: a running browser can hold it for as long as it runs.
+    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as connection:
+        return {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+
+
 def infer_cookie_database_family(path: Path) -> str:
     """Infer Firefox vs Chromium schema without reading cookie values."""
     expanded = path.expanduser()
     if not expanded.is_file():
         raise CookieManagerError(f"Cookie database not found: {expanded}")
 
-    uri = expanded.resolve().as_uri() + "?mode=ro"
+    base_uri = expanded.resolve().as_uri()
     try:
-        with closing(sqlite3.connect(uri, uri=True)) as connection:
-            tables = {
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
+        try:
+            tables = _table_names(base_uri + "?mode=ro")
+        except sqlite3.OperationalError:
+            # A running Firefox keeps an exclusive lock on the database. Table names do
+            # not change while it runs, so they can be read without taking a lock.
+            tables = _table_names(base_uri + "?mode=ro&immutable=1")
     except sqlite3.Error as exc:
         raise CookieManagerError(f"Could not inspect cookie database: {exc}") from exc
 
@@ -589,6 +647,60 @@ def resolve_browser_name(
         "for example --browser chrome, --browser edge, or --browser brave, so the "
         "correct keyring and decryption settings are used."
     )
+
+
+def _windows_decryption_hint(browser: str, error: Exception) -> Optional[str]:
+    """Explain a failed cookie decryption on Windows, where the usual cause is known."""
+    if sys.platform != "win32" or not str(error).startswith(WINDOWS_DECRYPTION_ERRORS):
+        return None
+    reason = str(error).rstrip(".")
+    return (
+        f"Could not decrypt {browser} cookies: {reason}. The usual cause on Windows is "
+        "App-Bound Encryption: Chrome and Edge 127 and later encrypt cookies so that "
+        "other applications cannot decrypt them, and Cookie Manager does not bypass it. "
+        "Use --browser firefox, or export the cookies with a tool inside the browser and "
+        "open that file with --load-netscape or --load-json."
+    )
+
+
+def _firefox_database_path(module: Any, selected: str) -> Optional[str]:
+    """Return the default-profile database that browser-cookie3 would open."""
+    browser_class = getattr(module, FIREFOX_LOADER_CLASSES[selected], None)
+    if browser_class is None:
+        return None
+    return getattr(browser_class(), "cookie_file", None)
+
+
+def _sqlite_user_version(path: Optional[str]) -> Optional[int]:
+    """Read ``PRAGMA user_version`` from the file header, without locking the database.
+
+    The SQLite file format stores it as a big-endian integer at byte 60. Reading the
+    header works while Firefox holds its lock, and it describes the same main database
+    file that browser-cookie3 copies.
+    """
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(64)
+    except OSError:
+        return None
+    if len(header) < 64 or not header.startswith(b"SQLite format 3\x00"):
+        return None
+    return int.from_bytes(header[60:64], "big")
+
+
+def _firefox_expiry_seconds(expires: Any, schema_version: Optional[int]) -> Any:
+    """Convert a stored Firefox expiry to whole seconds since the Unix epoch."""
+    if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+        return expires
+    if schema_version:
+        in_milliseconds = schema_version >= FIREFOX_MILLISECOND_EXPIRY_SCHEMA
+    else:
+        # No schema version to go by: a number past the year 9999 in seconds can only
+        # be milliseconds.
+        in_milliseconds = expires > MAX_COOKIE_EXPIRY
+    return int(expires // 1000) if in_milliseconds else expires
 
 
 def load_browser_records(
@@ -630,9 +742,20 @@ def load_browser_records(
             upstream_domain = normalize_filter_domain(domain)
         kwargs["domain_name"] = upstream_domain
 
+    is_firefox = selected in FIREFOX_LOADER_CLASSES
+    schema_version: Optional[int] = None
     try:
+        if is_firefox:
+            if "cookie_file" not in kwargs and "cookie_file" in signature.parameters:
+                default_database = _firefox_database_path(module, selected)
+                if default_database:
+                    kwargs["cookie_file"] = default_database
+            schema_version = _sqlite_user_version(kwargs.get("cookie_file"))
         jar = loader(**kwargs)
     except Exception as exc:
+        hint = _windows_decryption_hint(selected, exc)
+        if hint:
+            raise CookieManagerError(hint) from exc
         browser_error = getattr(module, "BrowserCookieError", ())
         if browser_error and isinstance(exc, browser_error):
             raise CookieManagerError(str(exc)) from exc
@@ -645,6 +768,8 @@ def load_browser_records(
     records: list[CookieRecord] = []
     errors: list[str] = []
     for index, cookie in enumerate(jar):
+        if is_firefox:
+            cookie.expires = _firefox_expiry_seconds(cookie.expires, schema_version)
         try:
             records.append(CookieRecord.from_cookie(cookie))
         except ValidationError as exc:
@@ -781,7 +906,8 @@ def load_netscape_records(path: Path) -> list[CookieRecord]:
         if secure_upper not in {"TRUE", "FALSE"}:
             raise ValidationError(f"Invalid secure flag at line {line_number}: {secure!r}")
 
-        if not name:
+        nameless = not name
+        if nameless:
             # Preserve the historical Netscape convention for nameless entries.
             name, value = value, ""
 
@@ -802,6 +928,7 @@ def load_netscape_records(path: Path) -> list[CookieRecord]:
                 expires=expiry_value,
                 httponly=httponly,
                 host_only=include_upper == "FALSE",
+                nameless=nameless,
             )
         except ValidationError as exc:
             raise ValidationError(f"Invalid cookie at line {line_number}: {exc}") from exc
@@ -905,7 +1032,7 @@ def netscape_export_text(records: Sequence[CookieRecord]) -> str:
         ):
             if any(ch in value for ch in "\t\r\n"):
                 raise ValidationError(
-                    f"Cookie {record.name!r} has a {label} that cannot be represented "
+                    f"Cookie {record.display_name()!r} has a {label} that cannot be represented "
                     "in Netscape format"
                 )
 
@@ -919,6 +1046,7 @@ def netscape_export_text(records: Sequence[CookieRecord]) -> str:
         secure = "TRUE" if record.secure else "FALSE"
         expires = "0" if record.expires is None else str(int(record.expires))
         prefix = "#HttpOnly_" if record.httponly else ""
+        name, value = ("", record.name) if record.nameless else (record.name, record.value)
         lines.append(
             "\t".join(
                 [
@@ -927,8 +1055,8 @@ def netscape_export_text(records: Sequence[CookieRecord]) -> str:
                     record.path,
                     secure,
                     expires,
-                    record.name,
-                    record.value,
+                    name,
+                    value,
                 ]
             )
         )
@@ -1024,7 +1152,7 @@ def print_records(records: Sequence[CookieRecord], *, show_values: bool) -> None
             ]
         )
         print(
-            f"{index:4d}  {record.name[:28]:<28}  {record.domain[:28]:<28}  "
+            f"{index:4d}  {record.display_name(show_values)[:28]:<28}  {record.domain[:28]:<28}  "
             f"{record.path[:12]:<12}  {flags:<12}  {format_expiry(record)[:29]:<29}  "
             f"{redact_value(record.value, show_values)}"
         )
@@ -1117,11 +1245,11 @@ def _cookie_names_from_request(cookie_header: Optional[str]) -> list[str]:
         return []
     names: list[str] = []
     for pair in cookie_header.split(";"):
-        if "=" in pair:
-            name, _ = pair.split("=", 1)
-            name = name.strip()
-            if name:
-                names.append(name)
+        name, separator, _ = pair.partition("=")
+        name = name.strip()
+        if name:
+            # Without "=" the text is the content of a nameless cookie, not a name.
+            names.append(name if separator else _redacted_nameless(name))
     return names
 
 
@@ -1214,6 +1342,8 @@ def test_url(
 def likely_auth_cookie_names(records: Sequence[CookieRecord]) -> list[str]:
     names = []
     for record in records:
+        if record.nameless:
+            continue
         lowered = record.name.lower()
         if (
             AUTH_COOKIE_RE.search(record.name)
@@ -1227,6 +1357,8 @@ def likely_auth_cookie_names(records: Sequence[CookieRecord]) -> list[str]:
 def cookie_prefix_warnings(records: Sequence[CookieRecord]) -> list[str]:
     warnings: list[str] = []
     for record in records:
+        if record.nameless:
+            continue
         lowered = record.name.lower()
         if lowered.startswith("__host-"):
             problems = []
@@ -1296,8 +1428,14 @@ def _prompt_bool(label: str, current: Optional[bool] = None) -> bool:
 
 
 def _prompt_cookie(existing: Optional[CookieRecord] = None) -> CookieRecord:
-    def prompt_text(label: str, current: Optional[str] = None, *, required: bool = False) -> str:
-        suffix = f" [{current}]" if current is not None else ""
+    def prompt_text(
+        label: str,
+        current: Optional[str] = None,
+        *,
+        required: bool = False,
+        shown: Optional[str] = None,
+    ) -> str:
+        suffix = f" [{current if shown is None else shown}]" if current is not None else ""
         while True:
             answer = input(f"{label}{suffix}: ").strip()
             if answer:
@@ -1308,8 +1446,19 @@ def _prompt_cookie(existing: Optional[CookieRecord] = None) -> CookieRecord:
                 return ""
             print(f"{label} is required.")
 
-    name = prompt_text("Name", existing.name if existing else None, required=True)
-    if existing:
+    name = prompt_text(
+        "Name",
+        existing.name if existing else None,
+        required=True,
+        shown=existing.display_name() if existing else None,
+    )
+    nameless = False
+    if existing and existing.nameless:
+        # The content is held in ``name``; entering a name turns it into the value.
+        content = getpass.getpass("Value (hidden; empty keeps current): ") or existing.name
+        nameless = name == existing.name
+        name, value = (content, "") if nameless else (name, content)
+    elif existing:
         new_value = getpass.getpass("Value (hidden; empty keeps current): ")
         value = existing.value if not new_value else new_value
     else:
@@ -1336,6 +1485,7 @@ def _prompt_cookie(existing: Optional[CookieRecord] = None) -> CookieRecord:
         httponly=httponly,
         host_only=host_only,
         rest=dict(existing.rest) if existing else {},
+        nameless=nameless,
     )
 
 
@@ -1428,20 +1578,20 @@ def interactive_editor(
                 records.append(_prompt_cookie())
                 dirty = True
                 print_cookie_prefix_warnings([records[-1]])
-                print(f"Added {records[-1].name}")
+                print(f"Added {records[-1].display_name()}")
 
             elif command in {"edit", "e"}:
                 index = _parse_editor_index(parts, records)
                 records[index] = _prompt_cookie(records[index])
                 dirty = True
                 print_cookie_prefix_warnings([records[index]])
-                print(f"Updated {records[index].name}")
+                print(f"Updated {records[index].display_name()}")
 
             elif command in {"delete", "d", "remove", "rm"}:
                 index = _parse_editor_index(parts, records)
                 removed = records.pop(index)
                 dirty = True
-                print(f"Deleted {removed.name}")
+                print(f"Deleted {removed.display_name()}")
 
             elif command in {"save-json", "sj"}:
                 output = Path(parts[1]) if len(parts) > 1 else Path(

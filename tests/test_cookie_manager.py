@@ -3,7 +3,9 @@ import io
 import json
 import os
 import socket
+import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -338,6 +340,165 @@ class BrowserLoaderTests(unittest.TestCase):
         self.assertEqual(calls["domain_name"], "")
 
 
+class WindowsDecryptionMessageTests(unittest.TestCase):
+    class BrowserCookieError(Exception):
+        pass
+
+    def load_error(self, platform, error):
+        def chrome(cookie_file=None, domain_name="", key_file=None):
+            raise error
+
+        fake_module = type(
+            "FakeBrowserCookie3",
+            (),
+            {
+                "chrome": staticmethod(chrome),
+                "BrowserCookieError": self.BrowserCookieError,
+            },
+        )
+        stderr = io.StringIO()
+        with mock.patch.object(cm, "_import_browser_cookie3", return_value=fake_module):
+            with mock.patch.object(cm.sys, "platform", platform):
+                with contextlib.redirect_stderr(stderr):
+                    result = cm.main(["--browser", "chrome", "--list"])
+        self.assertEqual(result, 1)
+        return stderr.getvalue()
+
+    def test_failed_decryption_on_windows_names_app_bound_encryption(self):
+        for error in (
+            self.BrowserCookieError("Unable to get key for cookie decryption"),
+            RuntimeError("Failed to decrypt the cipher text with DPAPI and no AES key."),
+        ):
+            with self.subTest(error=error):
+                message = self.load_error("win32", error)
+                self.assertIn(str(error), message)
+                self.assertIn("App-Bound Encryption", message)
+                self.assertIn("--load-netscape", message)
+
+    def test_other_failures_do_not_blame_app_bound_encryption(self):
+        decryption = self.BrowserCookieError("Unable to get key for cookie decryption")
+        unreadable = self.BrowserCookieError("Unable to read database file")
+        for platform, error in (("linux", decryption), ("win32", unreadable)):
+            with self.subTest(platform=platform):
+                message = self.load_error(platform, error)
+                self.assertIn(str(error), message)
+                self.assertNotIn("App-Bound Encryption", message)
+
+
+class FirefoxExpiryUnitTests(unittest.TestCase):
+    """Read made-up cookies.sqlite files through the real browser-cookie3 loaders.
+
+    Firefox stored the expiry in seconds up to schema 15 and stores it in milliseconds
+    from schema 16 (Firefox 142).
+    """
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.future = int(time.time()) + 30 * 86400
+        self.past = int(time.time()) - 86400
+
+    def make_database(self, path, *, schema_version, scale):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, name TEXT, value TEXT, "
+                "host TEXT, path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER)"
+            )
+            connection.executemany(
+                "INSERT INTO moz_cookies (name, value, host, path, expiry, isSecure, isHttpOnly) "
+                "VALUES (?, 'made-up', '.example.com', '/', ?, 1, 0)",
+                [
+                    ("live", self.future * scale + (scale - 1)),
+                    ("expired", self.past * scale),
+                ],
+            )
+            connection.execute(f"PRAGMA user_version = {schema_version}")
+            connection.commit()
+        return path
+
+    def export(self, *arguments):
+        output = self.directory / "export.json"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = cm.main([*arguments, "--export-json", str(output), "--force"])
+        self.assertEqual(result, 0, stderr.getvalue())
+        cookies = json.loads(output.read_text(encoding="utf-8"))["cookies"]
+        return {cookie["name"]: cookie["expires"] for cookie in cookies}, stderr.getvalue()
+
+    def test_both_units_load_and_expired_cookies_stay_omitted(self):
+        for schema_version, scale in ((15, 1), (16, 1000), (17, 1000)):
+            database = self.make_database(
+                self.directory / f"schema-{schema_version}" / "cookies.sqlite",
+                schema_version=schema_version,
+                scale=scale,
+            )
+            # Without --browser, the path any Firefox fork uses, the family is inferred.
+            for browser in ([], ["--browser", "firefox"], ["--browser", "librewolf"]):
+                with self.subTest(schema_version=schema_version, browser=browser):
+                    arguments = [*browser, "--cookie-file", str(database)]
+                    cookies, messages = self.export(*arguments)
+                    self.assertEqual(cookies, {"live": self.future})
+                    self.assertIn("Omitted 1 expired cookie(s)", messages)
+                    self.assertNotIn("skipped", messages)
+
+                    cookies, _ = self.export(*arguments, "--include-expired")
+                    self.assertEqual(cookies, {"live": self.future, "expired": self.past})
+
+    def test_unit_is_recognized_when_the_schema_version_is_missing(self):
+        for scale in (1, 1000):
+            with self.subTest(scale=scale):
+                database = self.make_database(
+                    self.directory / f"scale-{scale}" / "cookies.sqlite",
+                    schema_version=0,
+                    scale=scale,
+                )
+                cookies, _ = self.export("--cookie-file", str(database))
+                self.assertEqual(cookies, {"live": self.future})
+
+    def test_default_profile_uses_the_schema_of_its_own_database(self):
+        home = self.directory / "home"
+        if sys.platform == "win32":
+            roots = {"firefox": "Mozilla/Firefox", "librewolf": "librewolf"}
+        elif sys.platform == "darwin":
+            support = "Library/Application Support/"
+            roots = {"firefox": support + "Firefox", "librewolf": support + "librewolf"}
+        else:
+            roots = {"firefox": ".mozilla/firefox", "librewolf": ".librewolf"}
+        for browser, root in roots.items():
+            self.make_database(
+                home / root / "made-up.default" / "cookies.sqlite",
+                schema_version=16,
+                scale=1000,
+            )
+            (home / root / "profiles.ini").write_text(
+                "[Profile0]\nName=default\nIsRelative=1\nPath=made-up.default\nDefault=1\n",
+                encoding="utf-8",
+            )
+        environment = {
+            name: str(home) for name in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
+        }
+        for browser in roots:
+            with self.subTest(browser=browser), mock.patch.dict(os.environ, environment):
+                cookies, _ = self.export("--browser", browser, "--domain", "example.com")
+                self.assertEqual(cookies, {"live": self.future})
+
+    def test_database_locked_by_a_running_browser_can_be_recognized(self):
+        database = self.make_database(
+            self.directory / "cookies.sqlite", schema_version=16, scale=1000
+        )
+        with contextlib.closing(sqlite3.connect(database)) as running:
+            running.execute("PRAGMA locking_mode = EXCLUSIVE")
+            running.execute("PRAGMA journal_mode = WAL")
+            running.execute("UPDATE moz_cookies SET value = 'made-up-too'")
+            running.commit()
+            started = time.monotonic()
+            self.assertEqual(cm.resolve_browser_name(None, str(database), None), "firefox")
+            # SQLite would otherwise wait five seconds for the lock.
+            self.assertLess(time.monotonic() - started, 2)
+
+
 class BehaviorTests(unittest.TestCase):
     def test_deduplicate_last_wins(self):
         one = cm.CookieRecord("sid", "old", "example.com")
@@ -469,7 +630,151 @@ class BehaviorTests(unittest.TestCase):
         self.assertFalse(args.verify_tls)
 
 
+class ValueRedactionTests(unittest.TestCase):
+    CONTENT = "made-up-session-token"
+    MASKED = "<nameless, 21 chars>"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+
+    def write_netscape(self, *rows):
+        path = self.directory / "cookies.txt"
+        path.write_text("# Netscape HTTP Cookie File\n" + "".join(rows), encoding="utf-8")
+        return path
+
+    def nameless_file(self):
+        return self.write_netscape(f"example.com\tFALSE\t/\tFALSE\t0\t\t{self.CONTENT}\n")
+
+    def run_cli(self, *arguments):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = cm.main(list(arguments))
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_repr_hides_the_value(self):
+        record = cm.CookieRecord("sid", self.CONTENT, "example.com")
+        self.assertNotIn(self.CONTENT, repr(record))
+        self.assertNotIn(self.CONTENT, repr([record]))
+        self.assertIn("sid", repr(record))
+        nameless = cm.load_netscape_records(self.nameless_file())[0]
+        self.assertNotIn(self.CONTENT, repr(nameless))
+
+    def test_list_hides_the_content_of_a_nameless_cookie(self):
+        path = str(self.nameless_file())
+        result, stdout, stderr = self.run_cli("--load-netscape", path, "--list")
+        self.assertEqual(result, 0)
+        self.assertNotIn(self.CONTENT, stdout + stderr)
+        self.assertIn(self.MASKED, stdout)
+        _, stdout, _ = self.run_cli("--load-netscape", path, "--list", "--show-values")
+        self.assertIn(self.CONTENT, stdout)
+
+    def test_invalid_nameless_cookie_is_not_quoted_in_the_error(self):
+        path = self.write_netscape("example.com\tFALSE\t/\tFALSE\t0\t\tmade up token\n")
+        result, stdout, stderr = self.run_cli("--load-netscape", str(path), "--list")
+        self.assertEqual(result, 1)
+        self.assertIn("Invalid cookie at line 2", stderr)
+        self.assertNotIn("made up token", stdout + stderr)
+
+    def test_nameless_cookie_stays_nameless_in_both_export_formats(self):
+        source = str(self.nameless_file())
+        for load, export in (
+            ("--load-json", "--export-json"),
+            ("--load-netscape", "--export-netscape"),
+        ):
+            with self.subTest(export=export):
+                output = str(self.directory / "export")
+                result, stdout, stderr = self.run_cli(
+                    "--load-netscape", source, export, output, "--force"
+                )
+                self.assertEqual(result, 0)
+                self.assertNotIn(self.CONTENT, stdout + stderr)
+                self.assertIn(self.CONTENT, Path(output).read_text(encoding="utf-8"))
+                _, stdout, stderr = self.run_cli(load, output, "--list")
+                self.assertNotIn(self.CONTENT, stdout + stderr)
+                self.assertIn(self.MASKED, stdout)
+
+    def test_nameless_cookie_is_no_duplicate_of_a_cookie_named_like_its_content(self):
+        named = "example.com\tFALSE\t/\tFALSE\t0\tsid\tmade-up\n"
+        nameless = "example.com\tFALSE\t/\tFALSE\t0\t\tsid\n"
+        for rows in ((named, nameless), (nameless, named)):
+            with self.subTest(rows=rows):
+                records = cm.load_netscape_records(self.write_netscape(*rows))
+                unique, count = cm.deduplicate([*records, *records])
+                self.assertEqual(count, 2)
+                self.assertEqual(
+                    {(record.name, record.value, record.nameless) for record in unique},
+                    {("sid", "made-up", False), ("sid", "", True)},
+                )
+
+    def test_nameless_cookie_is_replayed_without_printing_it(self):
+        record = cm.load_netscape_records(self.nameless_file())[0]
+        header = cm._strict_cookie_header([record.to_cookie()], "http://example.com/")
+        self.assertEqual(header, self.CONTENT)
+        self.assertEqual(cm._cookie_names_from_request(header), [self.MASKED])
+        self.assertEqual(cm._cookie_names_from_request(f"a=1; {header}"), ["a", self.MASKED])
+
+    def test_editor_does_not_print_the_content_of_a_nameless_cookie(self):
+        answers = {
+            "kept": (["edit 0", "", "", "", "", "", "", "", "quit", "y"], ""),
+            "named": (["edit 0", "sid", "", "", "", "", "", "", "quit", "y"], ""),
+            "new content": (["edit 0", "", "", "", "", "", "", "", "quit", "y"], "other"),
+            "deleted": (["delete 0", "quit", "y"], ""),
+        }
+        expected = {
+            "kept": [(self.CONTENT, "", True)],
+            "named": [("sid", self.CONTENT, False)],
+            "new content": [("other", "", True)],
+            "deleted": [],
+        }
+        for case, (typed, hidden) in answers.items():
+            with self.subTest(case=case):
+                records = cm.load_netscape_records(self.nameless_file())
+                output = io.StringIO()
+
+                def answer(prompt="", replies=iter(typed), screen=output):
+                    screen.write(prompt)
+                    return next(replies)
+
+                with mock.patch("builtins.input", side_effect=answer):
+                    with mock.patch.object(cm.getpass, "getpass", return_value=hidden):
+                        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                            cm.interactive_editor(
+                                records,
+                                show_values=False,
+                                force=False,
+                                bare_json=False,
+                                timeout=2,
+                                allow_redirects=True,
+                                preview_bytes=100,
+                                headers={},
+                                user_agent=None,
+                                verify_tls=True,
+                            )
+                self.assertNotIn(self.CONTENT, output.getvalue())
+                self.assertEqual(
+                    [(record.name, record.value, record.nameless) for record in records],
+                    expected[case],
+                )
+
+
 class PublicCliContractTests(unittest.TestCase):
+    def test_every_place_names_the_same_version(self):
+        root = Path(cm.__file__).resolve().parent
+        if not (root / "pyproject.toml").is_file():
+            self.skipTest("the module is not imported from a source tree")
+        expected = {
+            "pyproject.toml": f'version = "{cm.VERSION}"',
+            "README.md": f"# Cookie Manager {cm.VERSION}",
+            "CHANGELOG.md": f"## {cm.VERSION} (",
+        }
+        for name, line in expected.items():
+            with self.subTest(file=name):
+                lines = (root / name).read_text(encoding="utf-8").splitlines()
+                self.assertTrue(any(item.startswith(line) for item in lines))
+        self.assertIn(f"Cookie Manager {cm.VERSION}\n", cm.__doc__)
+
     def test_no_arguments_prints_help_without_selecting_a_browser(self):
         stdout = io.StringIO()
         with mock.patch.object(
@@ -496,8 +801,6 @@ class PublicCliContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             firefox_db = Path(directory) / "firefox.sqlite"
             chromium_db = Path(directory) / "chromium.sqlite"
-            import sqlite3
-
             with contextlib.closing(sqlite3.connect(firefox_db)) as connection:
                 connection.execute("CREATE TABLE moz_cookies (id INTEGER)")
                 connection.commit()
@@ -538,6 +841,8 @@ class PublicCliContractTests(unittest.TestCase):
                 result = cm.main(["--load-json", str(path), "--list"])
         self.assertEqual(result, 0)
         self.assertIn("sid", stdout.getvalue())
+        self.assertIn("<6 chars>", stdout.getvalue())
+        self.assertNotIn("secret", stdout.getvalue() + stderr.getvalue())
         self.assertNotIn("Loaded 1 cookie", stdout.getvalue())
         self.assertIn("Loaded 1 cookie", stderr.getvalue())
 

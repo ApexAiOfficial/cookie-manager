@@ -1,4 +1,4 @@
-# Cookie Manager 2.1.2
+# Cookie Manager 2.1.3
 
 Cookie Manager is a security-conscious Python CLI for inspecting, editing, exporting, importing, and replaying browser cookies **you control and can legitimately access**.
 
@@ -72,6 +72,8 @@ chrome, chromium, firefox, edge, opera, opera_gx, brave,
 vivaldi, librewolf, arc, safari, lynx, w3m
 ```
 
+**Chrome and Edge on Windows:** since version 127, Chrome encrypts its cookies on Windows with [App-Bound Encryption](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html), which ties the key to Chrome itself: "If another app on the system tries to decrypt the same data, it will fail." Microsoft Edge has the [same protection](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-browser-policies/applicationboundencryptionenabled) since version 127, and other Chromium-based browsers may use it too. `browser-cookie3` cannot decrypt such cookies and Cookie Manager does not bypass the protection: the command stops with an error that says so and exports nothing. Use `--browser firefox`, or export the cookies with a tool inside the browser and open the file with `--load-netscape` or `--load-json`.
+
 Loader availability and decryption behavior vary by operating system, installed browser, browser profile, and keyring access. Cookie Manager reports an actionable error when the selected loader is unavailable or cannot read the profile.
 
 ## Explicit cookie databases
@@ -86,6 +88,10 @@ cookie-manager \
 ```
 
 Firefox-derived profiles that use the same cookie schema can use the same mechanism when the database is actually accessible.
+
+Firefox 142 and later store the cookie expiry in milliseconds, earlier versions in seconds. Cookie Manager reads the schema version of the database and converts accordingly, for Firefox, LibreWolf, and other Firefox-derived profiles.
+
+The database can be read while the browser is running. Cookies that the browser has so far written only to its write-ahead log (`cookies.sqlite-wal`) are not included; close the browser first when the export must be complete.
 
 Chromium-family databases require the browser to be named explicitly because decryption/keyring behavior can differ by browser:
 
@@ -136,7 +142,7 @@ help, h
 quit, q
 ```
 
-Cookie values remain redacted in listings unless `--show-values` is supplied or value visibility is explicitly toggled in the editor. Default redaction reveals only the value length, not any credential characters. New values are entered through hidden terminal input.
+Cookie values remain redacted in listings unless `--show-values` is supplied or value visibility is explicitly toggled in the editor. Default redaction reveals only the value length, not any credential characters. A cookie without a name (an empty name field in a Netscape file) is listed as `<nameless, N chars>`, because its only content is its value. New values are entered through hidden terminal input.
 
 ### Replay cookies with an HTTP GET
 
@@ -147,6 +153,8 @@ cookie-manager \
 ```
 
 The result reports status, final URL, redirect count, content type, content length, and the **names** of cookies attached to the final request. Cookie values are not printed by default.
+
+A cookie without a name counts as having its content as its name. If another cookie of that name has the same domain and path, only the later of the two is sent, without a warning.
 
 A bounded textual body preview is opt-in:
 
@@ -290,7 +298,7 @@ A site can therefore reject replay even when the cookie jar itself is valid.
 | Environment | Direct browser extraction | JSON/Netscape edit/export | `requests` replay | Notes |
 | --- | --- | --- | --- | --- |
 | Linux desktop | Supported where the selected `browser-cookie3` loader/profile/keyring works | Yes | Yes | Browser/keyring permissions can vary. |
-| Windows desktop | Supported where the selected loader/profile works | Yes | Yes | Verify ACLs for sensitive exports. |
+| Windows desktop | Firefox-family browsers; Chrome and Edge 127 and later are normally not readable (App-Bound Encryption) | Yes | Yes | Verify ACLs for sensitive exports. |
 | macOS desktop | Supported for loaders provided by `browser-cookie3` on macOS | Yes | Yes | Loader availability is browser-specific. |
 | Explicit Firefox-style DB | Yes, when accessible | Yes | Yes | Schema can be inferred safely. |
 | Explicit Chromium-family DB | Yes, when accessible and decryptable | Yes | Yes | `--browser` is required. |
@@ -322,7 +330,8 @@ The suite covers, among other things:
 - safe handling of final-path symlinks on POSIX;
 - browser-loader argument routing;
 - explicit source-selection behavior;
-- Firefox DB schema inference and Chromium refusal-to-guess behavior;
+- Firefox DB schema inference, including a locked database, and Chromium refusal-to-guess behavior;
+- Firefox expiry units before and after Firefox 142, read through the real `browser-cookie3` loaders from made-up databases;
 - import file/record limits;
 - positive finite HTTP timeout parsing;
 - Secure and path cookie policy at the send-time replay layer;
@@ -369,6 +378,10 @@ Cookie Manager deliberately does not:
 - obtain cookies from accounts or systems the user does not control.
 
 The project is intentionally compact: one implementation module, focused tests, standard Python packaging metadata, a security policy, and CI appropriate to the stated cross-platform support claims.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
