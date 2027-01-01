@@ -72,6 +72,8 @@ chrome, chromium, firefox, edge, opera, opera_gx, brave,
 vivaldi, librewolf, arc, safari, lynx, w3m
 ```
 
+**Chrome and Edge on Windows:** since version 127, Chrome encrypts its cookies on Windows with [App-Bound Encryption](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html), which ties the key to Chrome itself: "If another app on the system tries to decrypt the same data, it will fail." Microsoft Edge has the [same protection](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-browser-policies/applicationboundencryptionenabled) since version 127, and other Chromium-based browsers may use it too. `browser-cookie3` cannot decrypt such cookies and Cookie Manager does not bypass the protection: the command stops with an error that says so and exports nothing. Use `--browser firefox`, or export the cookies with a tool inside the browser and open the file with `--load-netscape` or `--load-json`.
+
 Loader availability and decryption behavior vary by operating system, installed browser, browser profile, and keyring access. Cookie Manager reports an actionable error when the selected loader is unavailable or cannot read the profile.
 
 ## Explicit cookie databases
@@ -294,7 +296,7 @@ A site can therefore reject replay even when the cookie jar itself is valid.
 | Environment | Direct browser extraction | JSON/Netscape edit/export | `requests` replay | Notes |
 | --- | --- | --- | --- | --- |
 | Linux desktop | Supported where the selected `browser-cookie3` loader/profile/keyring works | Yes | Yes | Browser/keyring permissions can vary. |
-| Windows desktop | Supported where the selected loader/profile works | Yes | Yes | Verify ACLs for sensitive exports. |
+| Windows desktop | Firefox-family browsers; Chrome and Edge 127 and later are normally not readable (App-Bound Encryption) | Yes | Yes | Verify ACLs for sensitive exports. |
 | macOS desktop | Supported for loaders provided by `browser-cookie3` on macOS | Yes | Yes | Loader availability is browser-specific. |
 | Explicit Firefox-style DB | Yes, when accessible | Yes | Yes | Schema can be inferred safely. |
 | Explicit Chromium-family DB | Yes, when accessible and decryptable | Yes | Yes | `--browser` is required. |

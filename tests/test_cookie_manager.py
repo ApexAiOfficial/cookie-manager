@@ -340,6 +340,51 @@ class BrowserLoaderTests(unittest.TestCase):
         self.assertEqual(calls["domain_name"], "")
 
 
+class WindowsDecryptionMessageTests(unittest.TestCase):
+    class BrowserCookieError(Exception):
+        pass
+
+    def load_error(self, platform, error):
+        def chrome(cookie_file=None, domain_name="", key_file=None):
+            raise error
+
+        fake_module = type(
+            "FakeBrowserCookie3",
+            (),
+            {
+                "chrome": staticmethod(chrome),
+                "BrowserCookieError": self.BrowserCookieError,
+            },
+        )
+        stderr = io.StringIO()
+        with mock.patch.object(cm, "_import_browser_cookie3", return_value=fake_module):
+            with mock.patch.object(cm.sys, "platform", platform):
+                with contextlib.redirect_stderr(stderr):
+                    result = cm.main(["--browser", "chrome", "--list"])
+        self.assertEqual(result, 1)
+        return stderr.getvalue()
+
+    def test_failed_decryption_on_windows_names_app_bound_encryption(self):
+        for error in (
+            self.BrowserCookieError("Unable to get key for cookie decryption"),
+            RuntimeError("Failed to decrypt the cipher text with DPAPI and no AES key."),
+        ):
+            with self.subTest(error=error):
+                message = self.load_error("win32", error)
+                self.assertIn(str(error), message)
+                self.assertIn("App-Bound Encryption", message)
+                self.assertIn("--load-netscape", message)
+
+    def test_other_failures_do_not_blame_app_bound_encryption(self):
+        decryption = self.BrowserCookieError("Unable to get key for cookie decryption")
+        unreadable = self.BrowserCookieError("Unable to read database file")
+        for platform, error in (("linux", decryption), ("win32", unreadable)):
+            with self.subTest(platform=platform):
+                message = self.load_error(platform, error)
+                self.assertIn(str(error), message)
+                self.assertNotIn("App-Bound Encryption", message)
+
+
 class FirefoxExpiryUnitTests(unittest.TestCase):
     """Read made-up cookies.sqlite files through the real browser-cookie3 loaders.
 

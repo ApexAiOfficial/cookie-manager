@@ -108,6 +108,12 @@ AUTH_COOKIE_RE = re.compile(
     r"(?:^|[_\-.])(?:session|sess|auth|token|access|refresh|sid|jwt|login|sso|user)(?:$|[_\-.])",
     re.IGNORECASE,
 )
+# browser-cookie3 raises one of these when a Chromium-based browser on Windows has
+# encrypted a cookie with a key that only the browser itself can use.
+WINDOWS_DECRYPTION_ERRORS = (
+    "Unable to get key for cookie decryption",
+    "Failed to decrypt the cipher text with DPAPI",
+)
 TEXT_CONTENT_TYPES = (
     "text/",
     "application/json",
@@ -607,6 +613,19 @@ def resolve_browser_name(
     )
 
 
+def _windows_decryption_hint(browser: str, error: Exception) -> Optional[str]:
+    """Explain a failed cookie decryption on Windows, where the usual cause is known."""
+    if sys.platform != "win32" or not str(error).startswith(WINDOWS_DECRYPTION_ERRORS):
+        return None
+    return (
+        f"Could not decrypt {browser} cookies: {error}. The usual cause on Windows is "
+        "App-Bound Encryption: Chrome and Edge 127 and later encrypt cookies so that "
+        "other applications cannot decrypt them, and Cookie Manager does not bypass it. "
+        "Use --browser firefox, or export the cookies with a tool inside the browser and "
+        "open that file with --load-netscape or --load-json."
+    )
+
+
 def _firefox_database_path(module: Any, selected: str) -> Optional[str]:
     """Return the default-profile database that browser-cookie3 would open."""
     browser_class = getattr(module, FIREFOX_LOADER_CLASSES[selected], None)
@@ -697,6 +716,9 @@ def load_browser_records(
             schema_version = _sqlite_user_version(kwargs.get("cookie_file"))
         jar = loader(**kwargs)
     except Exception as exc:
+        hint = _windows_decryption_hint(selected, exc)
+        if hint:
+            raise CookieManagerError(hint) from exc
         browser_error = getattr(module, "BrowserCookieError", ())
         if browser_error and isinstance(exc, browser_error):
             raise CookieManagerError(str(exc)) from exc
